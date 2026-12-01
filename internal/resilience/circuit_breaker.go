@@ -1,6 +1,7 @@
 package resilience
 
 import (
+	"log"
 	"sync"
 	"time"
 )
@@ -78,4 +79,178 @@ func NewCircuitBreaker(name string, cfg CircuitBreakerConfig) *CircuitBreaker {
 		recoveryTimeout:  cfg.RecoveryTimeout,
 		now:              time.Now,
 	}
+}
+
+// Acquire reports whether a request may use the upstream and returns a permit
+// that must later be completed with RecordSuccess, RecordFailure, or Abandon.
+// When recovery time expires, exactly one caller can acquire the half-open probe.
+func (cb *CircuitBreaker) Acquire() (*Permit, bool) {
+	cb.mu.Lock()
+	now := cb.now()
+	var permit *Permit
+	var transitioned bool
+	var from, to State
+	var failures int
+
+	switch cb.state {
+	case StateClosed:
+		permit = &Permit{breaker: cb, generation: cb.generation}
+		cb.mu.Unlock()
+		return permit, true
+
+	case StateOpen:
+		if now.Sub(cb.openedAt) < cb.recoveryTimeout {
+			cb.mu.Unlock()
+			return nil, false
+		}
+
+		from, to = cb.state, StateHalfOpen
+		cb.state = StateHalfOpen
+		cb.generation++
+		cb.probeInFlight = true
+		transitioned = true
+		permit = &Permit{
+			breaker:    cb,
+			generation: cb.generation,
+			probe:      true,
+		}
+
+	case StateHalfOpen:
+		if cb.probeInFlight {
+			cb.mu.Unlock()
+			return nil, false
+		}
+		cb.probeInFlight = true
+		permit = &Permit{
+			breaker:    cb,
+			generation: cb.generation,
+			probe:      true,
+		}
+	}
+
+	failures = cb.consecutiveFails
+	cb.mu.Unlock()
+
+	if transitioned {
+		cb.logTransition(from, to, failures)
+	}
+	return permit, permit != nil
+}
+
+// RecordSuccess records a successful upstream response. A success in CLOSED
+// resets the consecutive-failure count; a successful HALF-OPEN probe closes
+// the circuit. Outcomes from stale permits are ignored.
+func (cb *CircuitBreaker) RecordSuccess(p *Permit) {
+	cb.finish(p, outcomeSuccess)
+}
+
+// RecordFailure records an upstream failure. Reaching the configured threshold
+// opens a CLOSED circuit; any failed HALF-OPEN probe reopens it.
+func (cb *CircuitBreaker) RecordFailure(p *Permit) {
+	cb.finish(p, outcomeFailure)
+}
+
+// Abandon releases a HALF-OPEN probe without counting a failure. Use this when
+// the client cancels the request before an upstream outcome can be determined.
+func (cb *CircuitBreaker) Abandon(p *Permit) {
+	cb.finish(p, outcomeAbandoned)
+}
+
+type outcome uint8
+
+const (
+	outcomeSuccess outcome = iota
+	outcomeFailure
+	outcomeAbandoned
+)
+
+func (cb *CircuitBreaker) finish(p *Permit, result outcome) {
+	if p == nil || p.breaker != cb {
+		return
+	}
+
+	p.once.Do(func() {
+		cb.mu.Lock()
+		if p.generation != cb.generation {
+			cb.mu.Unlock()
+			return
+		}
+
+		var transitioned bool
+		var from, to State
+
+		switch cb.state {
+		case StateClosed:
+			if p.probe {
+				cb.mu.Unlock()
+				return
+			}
+			switch result {
+			case outcomeSuccess:
+				cb.consecutiveFails = 0
+			case outcomeFailure:
+				cb.consecutiveFails++
+				if cb.consecutiveFails >= cb.failureThreshold {
+					from, to = cb.state, StateOpen
+					cb.state = StateOpen
+					cb.openedAt = cb.now()
+					cb.probeInFlight = false
+					cb.generation++
+					transitioned = true
+				}
+			}
+
+		case StateHalfOpen:
+			if !p.probe || !cb.probeInFlight {
+				cb.mu.Unlock()
+				return
+			}
+			switch result {
+			case outcomeSuccess:
+				from, to = cb.state, StateClosed
+				cb.state = StateClosed
+				cb.consecutiveFails = 0
+				cb.openedAt = time.Time{}
+				cb.probeInFlight = false
+				cb.generation++
+				transitioned = true
+			case outcomeFailure:
+				from, to = cb.state, StateOpen
+				cb.state = StateOpen
+				cb.consecutiveFails++
+				cb.openedAt = cb.now()
+				cb.probeInFlight = false
+				cb.generation++
+				transitioned = true
+			case outcomeAbandoned:
+				cb.probeInFlight = false
+			}
+		}
+
+		failures := cb.consecutiveFails
+		cb.mu.Unlock()
+
+		if transitioned {
+			cb.logTransition(from, to, failures)
+		}
+	})
+}
+
+// State returns the current state. An OPEN circuit changes to HALF-OPEN when
+// a request calls Acquire after the recovery timeout has elapsed.
+func (cb *CircuitBreaker) State() State {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return cb.state
+}
+
+// ConsecutiveFailures returns the current consecutive-failure count.
+func (cb *CircuitBreaker) ConsecutiveFailures() int {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return cb.consecutiveFails
+}
+
+func (cb *CircuitBreaker) logTransition(from, to State, failures int) {
+	log.Printf("[CB] upstream=%s state=%s->%s failures=%d", cb.name, from, to, failures)
 }
