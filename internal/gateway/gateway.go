@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -14,12 +17,21 @@ import (
 	"rate-limiter-api/internal/config"
 	"rate-limiter-api/internal/proxy"
 	"rate-limiter-api/internal/ratelimiter"
+	"rate-limiter-api/internal/resilience"
+)
+
+const (
+	defaultCircuitFailureThreshold = 3
+	defaultCircuitRecoveryTimeout  = 10 * time.Second
+	baseRetryBackoff               = 100 * time.Millisecond
+	maxRetryBackoff                = 5 * time.Second
 )
 
 type Upstream struct {
 	URL     string
 	Healthy bool
 	mu      sync.RWMutex
+	breaker *resilience.CircuitBreaker
 }
 
 type Gateway struct {
@@ -36,27 +48,22 @@ type Gateway struct {
 func (u *Upstream) isHealthy() bool {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
-
 	return u.Healthy
 }
 
 func (u *Upstream) SetHealthy(healthy bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-
 	u.Healthy = healthy
 }
 
 func (g *Gateway) checkUpstream(upstream *Upstream) {
 	resp, err := g.healthClient.Get(upstream.URL + "/health")
-
 	if err != nil {
 		upstream.SetHealthy(false)
 		return
 	}
-
 	defer resp.Body.Close()
-
 	upstream.SetHealthy(resp.StatusCode >= 200 && resp.StatusCode < 300)
 }
 
@@ -69,59 +76,68 @@ func (g *Gateway) checkAllUpstreams() {
 }
 
 func (g *Gateway) StartHealthChecks(interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
 	ticker := time.NewTicker(interval)
-
 	go func() {
 		defer ticker.Stop()
 		for {
 			g.checkAllUpstreams()
-
 			<-ticker.C
 		}
 	}()
 }
 
-func (g *Gateway) selectUpstream(route *config.Route) string {
-
+// selectUpstream chooses an upstream that passes both the active health check
+// and its own circuit breaker. Acquiring a permit is what reserves the single
+// HALF-OPEN recovery probe, so callers must complete the permit with an outcome.
+func (g *Gateway) selectUpstream(route *config.Route) (*Upstream, *resilience.Permit) {
 	upstreams := g.upstreams[route.Path]
-
 	if len(upstreams) == 0 {
-		return ""
+		return nil, nil
 	}
-	start := g.nextUpstream.Add(1) - 1
 
+	start := g.nextUpstream.Add(1) - 1
 	for i := uint64(0); i < uint64(len(upstreams)); i++ {
 		index := (start + i) % uint64(len(upstreams))
-
-		if upstreams[index].isHealthy() {
-			return upstreams[index].URL
+		upstream := upstreams[index]
+		if !upstream.isHealthy() {
+			continue
 		}
-	}
 
-	return ""
+		permit, allowed := upstream.breaker.Acquire()
+		if !allowed {
+			continue
+		}
+		return upstream, permit
+	}
+	return nil, nil
 }
 
 func New(routes []config.Route, limiter *ratelimiter.RateLimiter,
 	ruleCache *ratelimiter.RuleCache, rp *proxy.ReverseProxy) *Gateway {
 
 	upstreams := make(map[string][]*Upstream)
+	breakerConfig := resilience.CircuitBreakerConfig{
+		FailureThreshold: defaultCircuitFailureThreshold,
+		RecoveryTimeout:  defaultCircuitRecoveryTimeout,
+	}
 
 	for _, route := range routes {
-		for _, url := range route.Upstreams {
+		for _, upstreamURL := range route.Upstreams {
 			upstreams[route.Path] = append(
 				upstreams[route.Path],
 				&Upstream{
-					URL:     url,
+					URL:     upstreamURL,
 					Healthy: true,
+					breaker: resilience.NewCircuitBreaker(upstreamURL, breakerConfig),
 				},
 			)
 		}
 	}
 
-	healthClient := &http.Client{
-		Timeout: 2 * time.Second,
-	}
-
+	healthClient := &http.Client{Timeout: 2 * time.Second}
 	return &Gateway{
 		routes:       routes,
 		limiter:      limiter,
@@ -135,7 +151,6 @@ func New(routes []config.Route, limiter *ratelimiter.RateLimiter,
 func (g *Gateway) MatchRoute(path string) (*config.Route, bool) {
 	for i := range g.routes {
 		route := &g.routes[i]
-
 		if path == route.Path || strings.HasPrefix(path, route.Path+"/") {
 			return route, true
 		}
@@ -146,20 +161,81 @@ func (g *Gateway) MatchRoute(path string) (*config.Route, bool) {
 func apiHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusNotFound)
-	w.Write([]byte(`{"error": "no route matched"}`))
+	_, _ = w.Write([]byte(`{"error": "no route matched"}`))
 }
 
-func (g *Gateway) markUpstreamUnhealthy(
-	route *config.Route,
-	url string,
-) {
-	upstreams := g.upstreams[route.Path]
+// ensureReplayableBody buffers a body only when multiple attempts may be made
+// and no GetBody function is already available. It reads the original stream
+// once and then supplies a fresh reader for every failover attempt.
+func ensureReplayableBody(r *http.Request) error {
+	if r.Body == nil || r.Body == http.NoBody ||
+		(r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		r.Body = http.NoBody
+		r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		return nil
+	}
+	if r.GetBody != nil {
+		return nil
+	}
 
-	for _, upstream := range upstreams {
-		if upstream.URL == url {
-			upstream.SetHealthy(false)
-			return
-		}
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	_ = r.Body.Close()
+
+	// Keep a private copy so each attempt gets an independent reader.
+	bodyBytes = append([]byte(nil), bodyBytes...)
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+	}
+
+	firstBody, err := r.GetBody()
+	if err != nil {
+		return err
+	}
+	r.Body = firstBody
+	return nil
+}
+
+func setAttemptBody(original, outgoing *http.Request) error {
+	if original.Body == nil || original.Body == http.NoBody ||
+		(original.ContentLength == 0 && len(original.TransferEncoding) == 0) {
+		outgoing.Body = http.NoBody
+		outgoing.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		return nil
+	}
+
+	if original.GetBody == nil {
+		// This path is expected only when the request will have one attempt.
+		outgoing.Body = original.Body
+		return nil
+	}
+	body, err := original.GetBody()
+	if err != nil {
+		return err
+	}
+	outgoing.Body = body
+	outgoing.GetBody = original.GetBody
+	return nil
+}
+
+func waitForRetry(ctx context.Context, failedAttempt int) bool {
+	delay := baseRetryBackoff
+	for i := 0; i < failedAttempt && delay < maxRetryBackoff; i++ {
+		delay *= 2
+	}
+	if delay > maxRetryBackoff {
+		delay = maxRetryBackoff
+	}
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -168,78 +244,93 @@ func (g *Gateway) proxyWithFailover(
 	r *http.Request,
 	route *config.Route,
 ) {
-	for attempt := 0; attempt <= route.Retries; attempt++ {
+	retries := route.Retries
+	if retries < 0 {
+		retries = 0
+	}
+	maxAttemptIndex := retries
 
-		upstream := g.selectUpstream(route)
+	if maxAttemptIndex > 0 {
+		if err := ensureReplayableBody(r); err != nil {
+			http.Error(w, "Unable to read request body", http.StatusBadRequest)
+			return
+		}
+	}
 
-		if upstream == "" {
-			http.Error(
-				w,
-				"No healthy upstream available",
-				http.StatusServiceUnavailable,
-			)
+	for attempt := 0; attempt <= maxAttemptIndex; attempt++ {
+		if r.Context().Err() != nil {
 			return
 		}
 
-		target, err := url.Parse(upstream)
-		if err != nil {
+		upstream, permit := g.selectUpstream(route)
+		if upstream == nil {
+			http.Error(w, "No eligible upstream available", http.StatusServiceUnavailable)
+			return
+		}
+
+		target, err := url.Parse(upstream.URL)
+		if err != nil || target.Scheme == "" || target.Host == "" {
+			upstream.breaker.Abandon(permit)
 			http.Error(w, "Invalid upstream", http.StatusBadGateway)
 			return
 		}
 
-		req := g.proxy.PrepareRequest(
-			r,
-			target,
-			route.Path,
-		)
+		req := g.proxy.PrepareRequest(r, target, route.Path)
+		if err := setAttemptBody(r, req); err != nil {
+			upstream.breaker.Abandon(permit)
+			http.Error(w, "Unable to replay request body", http.StatusBadRequest)
+			return
+		}
 
 		resp, err := g.proxy.Do(req)
-
-		// Network / connection failure
 		if err != nil {
-			g.markUpstreamUnhealthy(route, upstream)
+			// A cancelled client request is not evidence that the upstream failed.
+			if r.Context().Err() != nil {
+				upstream.breaker.Abandon(permit)
+				return
+			}
 
-			if attempt == route.Retries {
-				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			upstream.breaker.RecordFailure(permit)
+			if attempt == maxAttemptIndex {
+				var netErr net.Error
+				if errors.As(err, &netErr) && netErr.Timeout() {
 					http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 				} else {
 					http.Error(w, "Bad Gateway", http.StatusBadGateway)
 				}
 				return
 			}
-
+			if !waitForRetry(r.Context(), attempt) {
+				return
+			}
 			continue
 		}
 
-		// Retryable upstream response
 		if proxy.IsRetryableStatus(resp.StatusCode) {
-			resp.Body.Close()
-
-			if attempt == route.Retries {
+			_ = resp.Body.Close()
+			upstream.breaker.RecordFailure(permit)
+			if attempt == maxAttemptIndex {
 				http.Error(w, "Bad Gateway", resp.StatusCode)
 				return
 			}
-
+			if !waitForRetry(r.Context(), attempt) {
+				return
+			}
 			continue
 		}
 
-		// Successful/non-retryable response
+		upstream.breaker.RecordSuccess(permit)
 		defer resp.Body.Close()
-
 		proxy.RemoveHopByHopHeaders(resp.Header)
-
 		for key, values := range resp.Header {
 			for _, value := range values {
 				w.Header().Add(key, value)
 			}
 		}
-
 		w.WriteHeader(resp.StatusCode)
-
 		if _, err := io.Copy(w, resp.Body); err != nil {
-			log.Printf("Error copying response: %v", err)
+			log.Printf("[Gateway] Error copying upstream response: %v", err)
 		}
-
 		return
 	}
 }
@@ -259,14 +350,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allowed, remaining, resetTime, err :=
-		g.limiter.AllowSlidingWindow(
-			ctx,
-			userID,
-			rule.Limit,
-			rule.Window,
-		)
-
+	allowed, remaining, resetTime, err := g.limiter.AllowSlidingWindow(
+		ctx,
+		userID,
+		rule.Limit,
+		rule.Window,
+	)
 	if err != nil {
 		log.Printf("[Rate limiter error] %v", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -274,14 +363,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ratelimiter.SetRateLimitHeaders(w, int64(rule.Limit), remaining, resetTime)
-
 	if !allowed {
 		ratelimiter.WriteDenied(w)
 		return
 	}
 
 	route, ok := g.MatchRoute(r.URL.Path)
-
 	if !ok {
 		apiHandler(w, r)
 		return
