@@ -75,6 +75,12 @@ func (g *Gateway) checkAllUpstreams() {
 	}
 }
 
+func (g *Gateway) SetHealthCheckTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		g.healthClient.Timeout = timeout
+	}
+}
+
 func (g *Gateway) StartHealthChecks(interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Second
@@ -220,13 +226,23 @@ func setAttemptBody(original, outgoing *http.Request) error {
 	return nil
 }
 
-func waitForRetry(ctx context.Context, failedAttempt int) bool {
-	delay := baseRetryBackoff
-	for i := 0; i < failedAttempt && delay < maxRetryBackoff; i++ {
+func waitForRetry(ctx context.Context, failedAttempt int, base, max time.Duration) bool {
+	if base <= 0 {
+		base = baseRetryBackoff
+	}
+	if max <= 0 {
+		max = maxRetryBackoff
+	}
+	if max < base {
+		max = base
+	}
+
+	delay := base
+	for i := 0; i < failedAttempt && delay < max; i++ {
 		delay *= 2
 	}
-	if delay > maxRetryBackoff {
-		delay = maxRetryBackoff
+	if delay > max {
+		delay = max
 	}
 
 	timer := time.NewTimer(delay)
@@ -237,6 +253,18 @@ func waitForRetry(ctx context.Context, failedAttempt int) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+func isRetryableStatus(status int, custom []int) bool {
+	if len(custom) == 0 {
+		return proxy.IsRetryableStatus(status)
+	}
+	for _, s := range custom {
+		if status == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Gateway) proxyWithFailover(
@@ -282,8 +310,16 @@ func (g *Gateway) proxyWithFailover(
 			return
 		}
 
+		cancelAttempt := func() {}
+		if route.Timeout > 0 {
+			var attemptCtx context.Context
+			attemptCtx, cancelAttempt = context.WithTimeout(req.Context(), route.Timeout)
+			req = req.WithContext(attemptCtx)
+		}
+
 		resp, err := g.proxy.Do(req)
 		if err != nil {
+			cancelAttempt()
 			// A cancelled client request is not evidence that the upstream failed.
 			if r.Context().Err() != nil {
 				upstream.breaker.Abandon(permit)
@@ -293,33 +329,35 @@ func (g *Gateway) proxyWithFailover(
 			upstream.breaker.RecordFailure(permit)
 			if attempt == maxAttemptIndex {
 				var netErr net.Error
-				if errors.As(err, &netErr) && netErr.Timeout() {
+				if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, context.DeadlineExceeded) {
 					http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 				} else {
 					http.Error(w, "Bad Gateway", http.StatusBadGateway)
 				}
 				return
 			}
-			if !waitForRetry(r.Context(), attempt) {
+			if !waitForRetry(r.Context(), attempt, route.RetryBackoff, route.MaxRetryBackoff) {
 				return
 			}
 			continue
 		}
 
-		if proxy.IsRetryableStatus(resp.StatusCode) {
+		if isRetryableStatus(resp.StatusCode, route.RetryableStatuses) {
 			_ = resp.Body.Close()
+			cancelAttempt()
 			upstream.breaker.RecordFailure(permit)
 			if attempt == maxAttemptIndex {
 				http.Error(w, "Bad Gateway", resp.StatusCode)
 				return
 			}
-			if !waitForRetry(r.Context(), attempt) {
+			if !waitForRetry(r.Context(), attempt, route.RetryBackoff, route.MaxRetryBackoff) {
 				return
 			}
 			continue
 		}
 
 		upstream.breaker.RecordSuccess(permit)
+		defer cancelAttempt()
 		defer resp.Body.Close()
 		proxy.RemoveHopByHopHeaders(resp.Header)
 		for key, values := range resp.Header {

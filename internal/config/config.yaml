@@ -1,27 +1,51 @@
 server:
-  port : 8080
+  port: 8080
+  read_header_timeout: 10s
+  shutdown_timeout: 10s
 
-routes :
+health_check:
+  interval: 5s
+  timeout: 2s
+
+upstream_timeout:
+  dial: 5s
+  tls_handshake: 5s
+  response_header: 10s
+  request: 15s
+
+routes:
   - path: /api/users
-    upstreams : 
+    upstreams:
       - http://localhost:9000
       - http://localhost:9010
       - http://localhost:9020
     strip_prefix: true
-    retries : 2
+    retries: 2
+    retry_backoff: 100ms
+    max_retry_backoff: 5s
+    retryable_statuses: [502, 503, 504]
+    timeout: 15s
 
   - path: /api/orders
-    upstreams : 
+    upstreams:
       - http://localhost:9001
       - http://localhost:9011
       - http://localhost:9021
     strip_prefix: true
-    retries : 2
+    retries: 2
+    retry_backoff: 100ms
+    max_retry_backoff: 5s
+    retryable_statuses: [502, 503, 504]
+    timeout: 15s
 
   - path: /api/auth
-    upstreams : 
+    upstreams:
       - http://localhost:9002
       - http://localhost:9012
       - http://localhost:9022
     strip_prefix: true
-    retries : 2 
+    retries: 2
+    retry_backoff: 100ms
+    max_retry_backoff: 5s
+    retryable_statuses: [502, 503, 504]
+    timeout: 15s

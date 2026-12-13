@@ -54,27 +54,28 @@ func main() {
 		IdleConnTimeout:     90 * time.Second,
 
 		DialContext: (&net.Dialer{
-			Timeout: 5 * time.Second,
+			Timeout: cfg.UpstreamTimeout.Dial,
 		}).DialContext,
 
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
+		TLSHandshakeTimeout:   cfg.UpstreamTimeout.TLSHandshake,
+		ResponseHeaderTimeout: cfg.UpstreamTimeout.ResponseHeader,
 	}
 
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   15 * time.Second,
+		Timeout:   cfg.UpstreamTimeout.Request,
 	}
 
 	rp := proxy.New(client)
 
 	gw := gateway.New(cfg.Routes, limiter, ruleCache, rp)
-	gw.StartHealthChecks(5 * time.Second)
+	gw.SetHealthCheckTimeout(cfg.HealthCheck.Timeout)
+	gw.StartHealthChecks(cfg.HealthCheck.Interval)
 
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Server.Port),
 		Handler:           gw,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -89,7 +90,7 @@ func main() {
 
 	<-ctx.Done()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
 	defer cancel()
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
