@@ -25,15 +25,21 @@ type UpstreamTimeoutConfig struct {
 	Request        time.Duration `yaml:"request"`
 }
 
+type StreamingConfig struct {
+	IdleTimeout time.Duration `yaml:"idle_timeout"`
+	MaxDuration time.Duration `yaml:"max_duration"`
+}
+
 type Route struct {
-	Path              string        `yaml:"path"`
-	Upstreams         []string      `yaml:"upstreams"`
-	StripPrefix       bool          `yaml:"strip_prefix"`
-	Retries           int           `yaml:"retries"`
-	RetryBackoff      time.Duration `yaml:"retry_backoff"`
-	MaxRetryBackoff   time.Duration `yaml:"max_retry_backoff"`
-	RetryableStatuses []int         `yaml:"retryable_statuses"`
-	Timeout           time.Duration `yaml:"timeout"`
+	Path              string          `yaml:"path"`
+	Upstreams         []string        `yaml:"upstreams"`
+	StripPrefix       bool            `yaml:"strip_prefix"`
+	Retries           int             `yaml:"retries"`
+	RetryBackoff      time.Duration   `yaml:"retry_backoff"`
+	MaxRetryBackoff   time.Duration   `yaml:"max_retry_backoff"`
+	RetryableStatuses []int           `yaml:"retryable_statuses"`
+	Timeout           time.Duration   `yaml:"timeout"`
+	Streaming         StreamingConfig `yaml:"streaming"`
 }
 
 type Config struct {
@@ -70,6 +76,11 @@ func (c *Config) applyDefaults() {
 	}
 	if c.UpstreamTimeout.Request <= 0 {
 		c.UpstreamTimeout.Request = 15 * time.Second
+	}
+	for i := range c.Routes {
+		if c.Routes[i].Streaming.IdleTimeout <= 0 {
+			c.Routes[i].Streaming.IdleTimeout = 60 * time.Second
+		}
 	}
 }
 

@@ -25,6 +25,9 @@ routes:
     max_retry_backoff: 5s
     retryable_statuses: [502, 503, 504]
     timeout: 15s
+    streaming:
+      idle_timeout: 60s
+      max_duration: 0s
 
   - path: /api/orders
     upstreams:
@@ -37,6 +40,9 @@ routes:
     max_retry_backoff: 5s
     retryable_statuses: [502, 503, 504]
     timeout: 15s
+    streaming:
+      idle_timeout: 60s
+      max_duration: 0s
 
   - path: /api/auth
     upstreams:
@@ -49,3 +55,6 @@ routes:
     max_retry_backoff: 5s
     retryable_statuses: [502, 503, 504]
     timeout: 15s
+    streaming:
+      idle_timeout: 60s
+      max_duration: 0s

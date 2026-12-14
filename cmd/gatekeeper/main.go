@@ -61,14 +61,16 @@ func main() {
 		ResponseHeaderTimeout: cfg.UpstreamTimeout.ResponseHeader,
 	}
 
+	// Leave client.Timeout unset so long-lived SSE streams aren't terminated mid-stream;
+	// non-streaming requests are bounded per-attempt by Gateway.SetRequestTimeout.
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   cfg.UpstreamTimeout.Request,
 	}
 
 	rp := proxy.New(client)
 
 	gw := gateway.New(cfg.Routes, limiter, ruleCache, rp)
+	gw.SetRequestTimeout(cfg.UpstreamTimeout.Request)
 	gw.SetHealthCheckTimeout(cfg.HealthCheck.Timeout)
 	gw.StartHealthChecks(cfg.HealthCheck.Interval)
 

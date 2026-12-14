@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -366,10 +367,47 @@ func (g *Gateway) proxyWithFailover(
 			}
 		}
 		w.WriteHeader(resp.StatusCode)
-		if _, err := io.Copy(w, resp.Body); err != nil {
-			log.Printf("[Gateway] Error copying upstream response: %v", err)
+		var copyErr error
+		if isSSEContentType(resp.Header.Get("Content-Type")) {
+			copyErr = copySSE(w, resp.Body)
+		} else {
+			_, copyErr = io.Copy(w, resp.Body)
+		}
+		if copyErr != nil {
+			log.Printf("[Gateway] Error copying upstream response: %v", copyErr)
 		}
 		return
+	}
+}
+
+func isSSEContentType(contentType string) bool {
+	if contentType == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && strings.EqualFold(mediaType, "text/event-stream")
+}
+
+func copySSE(w http.ResponseWriter, body io.Reader) error {
+	rc := http.NewResponseController(w)
+	// Flush response headers immediately so SSE clients don't wait for the first chunk.
+	_ = rc.Flush()
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+			_ = rc.Flush()
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
 	}
 }
 
