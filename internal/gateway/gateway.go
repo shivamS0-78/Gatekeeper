@@ -41,9 +41,10 @@ type Gateway struct {
 	ruleCache *ratelimiter.RuleCache
 	proxy     *proxy.ReverseProxy
 
-	upstreams    map[string][]*Upstream
-	nextUpstream atomic.Uint64
-	healthClient *http.Client
+	upstreams      map[string][]*Upstream
+	nextUpstream   atomic.Uint64
+	healthClient   *http.Client
+	requestTimeout time.Duration
 }
 
 func (u *Upstream) isHealthy() bool {
@@ -79,6 +80,12 @@ func (g *Gateway) checkAllUpstreams() {
 func (g *Gateway) SetHealthCheckTimeout(timeout time.Duration) {
 	if timeout > 0 {
 		g.healthClient.Timeout = timeout
+	}
+}
+
+func (g *Gateway) SetRequestTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		g.requestTimeout = timeout
 	}
 }
 
@@ -311,15 +318,27 @@ func (g *Gateway) proxyWithFailover(
 			return
 		}
 
-		cancelAttempt := func() {}
-		if route.Timeout > 0 {
-			var attemptCtx context.Context
-			attemptCtx, cancelAttempt = context.WithTimeout(req.Context(), route.Timeout)
-			req = req.WithContext(attemptCtx)
+		reqTimeout := route.Timeout
+		if reqTimeout <= 0 {
+			reqTimeout = g.requestTimeout
+		}
+
+		attemptCtx, cancelAttempt := context.WithCancel(req.Context())
+		req = req.WithContext(attemptCtx)
+		var timedOut atomic.Bool
+		var reqTimer *time.Timer
+		if reqTimeout > 0 {
+			reqTimer = time.AfterFunc(reqTimeout, func() {
+				timedOut.Store(true)
+				cancelAttempt()
+			})
 		}
 
 		resp, err := g.proxy.Do(req)
 		if err != nil {
+			if reqTimer != nil {
+				reqTimer.Stop()
+			}
 			cancelAttempt()
 			// A cancelled client request is not evidence that the upstream failed.
 			if r.Context().Err() != nil {
@@ -330,7 +349,7 @@ func (g *Gateway) proxyWithFailover(
 			upstream.breaker.RecordFailure(permit)
 			if attempt == maxAttemptIndex {
 				var netErr net.Error
-				if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, context.DeadlineExceeded) {
+				if timedOut.Load() || (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, context.DeadlineExceeded) {
 					http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 				} else {
 					http.Error(w, "Bad Gateway", http.StatusBadGateway)
@@ -344,6 +363,9 @@ func (g *Gateway) proxyWithFailover(
 		}
 
 		if isRetryableStatus(resp.StatusCode, route.RetryableStatuses) {
+			if reqTimer != nil {
+				reqTimer.Stop()
+			}
 			_ = resp.Body.Close()
 			cancelAttempt()
 			upstream.breaker.RecordFailure(permit)
@@ -357,6 +379,16 @@ func (g *Gateway) proxyWithFailover(
 			continue
 		}
 
+		isSSE := isSSEContentType(resp.Header.Get("Content-Type"))
+		if reqTimer != nil {
+			if isSSE {
+				// Decouple long-lived SSE streams from the non-streaming request timeout.
+				reqTimer.Stop()
+			} else {
+				defer reqTimer.Stop()
+			}
+		}
+
 		upstream.breaker.RecordSuccess(permit)
 		defer cancelAttempt()
 		defer resp.Body.Close()
@@ -366,15 +398,29 @@ func (g *Gateway) proxyWithFailover(
 				w.Header().Add(key, value)
 			}
 		}
+		if isSSE && w.Header().Get("X-Accel-Buffering") == "" {
+			w.Header().Set("X-Accel-Buffering", "no")
+		}
 		w.WriteHeader(resp.StatusCode)
 		var copyErr error
-		if isSSEContentType(resp.Header.Get("Content-Type")) {
-			copyErr = copySSE(w, resp.Body)
+		if isSSE {
+			copyErr = copySSE(
+				r.Context(),
+				cancelAttempt,
+				w,
+				resp.Body,
+				route.Streaming.IdleTimeout,
+				route.Streaming.MaxDuration,
+			)
 		} else {
 			_, copyErr = io.Copy(w, resp.Body)
 		}
 		if copyErr != nil {
-			log.Printf("[Gateway] Error copying upstream response: %v", copyErr)
+			if errors.Is(copyErr, context.Canceled) {
+				log.Printf("[Gateway] SSE stream cancelled by client")
+			} else {
+				log.Printf("[Gateway] Error copying upstream response: %v", copyErr)
+			}
 		}
 		return
 	}
@@ -388,15 +434,84 @@ func isSSEContentType(contentType string) bool {
 	return err == nil && strings.EqualFold(mediaType, "text/event-stream")
 }
 
-func copySSE(w http.ResponseWriter, body io.Reader) error {
+var (
+	errStreamIdleTimeout = errors.New("stream idle timeout")
+	errStreamMaxDuration = errors.New("stream max duration exceeded")
+)
+
+func copySSE(
+	clientCtx context.Context,
+	cancelUpstream context.CancelFunc,
+	w http.ResponseWriter,
+	body io.Reader,
+	idleTimeout, maxDuration time.Duration,
+) error {
 	rc := http.NewResponseController(w)
 	// Flush response headers immediately so SSE clients don't wait for the first chunk.
 	_ = rc.Flush()
+
+	var timeoutReason atomic.Value
+	var wg sync.WaitGroup
+	var activity chan struct{}
+	var done chan struct{}
+
+	if idleTimeout > 0 || maxDuration > 0 {
+		activity = make(chan struct{}, 1)
+		done = make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var idleTimer, maxTimer *time.Timer
+			var idleCh, maxCh <-chan time.Time
+			if idleTimeout > 0 {
+				idleTimer = time.NewTimer(idleTimeout)
+				defer idleTimer.Stop()
+				idleCh = idleTimer.C
+			}
+			if maxDuration > 0 {
+				maxTimer = time.NewTimer(maxDuration)
+				defer maxTimer.Stop()
+				maxCh = maxTimer.C
+			}
+			for {
+				select {
+				case <-done:
+					return
+				case <-activity:
+					if idleTimer != nil {
+						idleTimer.Stop()
+						idleTimer.Reset(idleTimeout)
+					}
+				case <-idleCh:
+					timeoutReason.Store(errStreamIdleTimeout)
+					cancelUpstream()
+					return
+				case <-maxCh:
+					timeoutReason.Store(errStreamMaxDuration)
+					cancelUpstream()
+					return
+				}
+			}
+		}()
+	}
+
+	defer func() {
+		if done != nil {
+			close(done)
+			wg.Wait()
+		}
+	}()
 
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := body.Read(buf)
 		if n > 0 {
+			if activity != nil {
+				select {
+				case activity <- struct{}{}:
+				default:
+				}
+			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				return writeErr
 			}
@@ -405,6 +520,12 @@ func copySSE(w http.ResponseWriter, body io.Reader) error {
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				return nil
+			}
+			if reason, ok := timeoutReason.Load().(error); ok {
+				return reason
+			}
+			if clientCtx.Err() != nil {
+				return clientCtx.Err()
 			}
 			return readErr
 		}
