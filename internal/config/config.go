@@ -34,10 +34,15 @@ type StreamingConfig struct {
 	MaxDuration time.Duration `yaml:"max_duration"`
 }
 
+type AuthConfig struct {
+	APIKeys map[string]string `yaml:"api_keys"`
+}
+
 type Route struct {
 	Path              string          `yaml:"path"`
 	Upstreams         []string        `yaml:"upstreams"`
 	StripPrefix       bool            `yaml:"strip_prefix"`
+	AuthRequired      bool            `yaml:"auth_required"`
 	Retries           int             `yaml:"retries"`
 	RetryBackoff      time.Duration   `yaml:"retry_backoff"`
 	MaxRetryBackoff   time.Duration   `yaml:"max_retry_backoff"`
@@ -50,6 +55,7 @@ type Config struct {
 	Server          ServerConfig          `yaml:"server"`
 	HealthCheck     HealthCheckConfig     `yaml:"health_check"`
 	UpstreamTimeout UpstreamTimeoutConfig `yaml:"upstream_timeout"`
+	Auth            AuthConfig            `yaml:"auth"`
 	Routes          []Route               `yaml:"routes"`
 }
 
@@ -103,6 +109,12 @@ func (c *Config) Validate() error {
 		return errors.New("upstream_timeout durations cannot be negative")
 	}
 
+	for key, clientID := range c.Auth.APIKeys {
+		if strings.TrimSpace(key) == "" || strings.TrimSpace(clientID) == "" {
+			return errors.New("auth.api_keys entries must have non-empty key and client_id")
+		}
+	}
+
 	seenPaths := make(map[string]struct{}, len(c.Routes))
 	for i, r := range c.Routes {
 		if r.Path == "" || !strings.HasPrefix(r.Path, "/") {
@@ -138,6 +150,33 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func (c *Config) loadEnvAPIKeys() error {
+	raw := strings.TrimSpace(os.Getenv("API_KEYS"))
+	if raw == "" {
+		return nil
+	}
+	if c.Auth.APIKeys == nil {
+		c.Auth.APIKeys = make(map[string]string)
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		key, clientID, ok := strings.Cut(entry, ":")
+		if !ok {
+			return fmt.Errorf("invalid API_KEYS entry %q: expected key:client_id", entry)
+		}
+		key = strings.TrimSpace(key)
+		clientID = strings.TrimSpace(clientID)
+		if key == "" || clientID == "" {
+			return fmt.Errorf("invalid API_KEYS entry %q: empty key or client_id", entry)
+		}
+		c.Auth.APIKeys[key] = clientID
+	}
+	return nil
+}
+
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 
@@ -148,6 +187,9 @@ func LoadConfig(path string) (*Config, error) {
 	var config Config
 
 	if err := yaml.Unmarshal(data, &config); err != nil {
+		return nil, err
+	}
+	if err := config.loadEnvAPIKeys(); err != nil {
 		return nil, err
 	}
 	if err := config.Validate(); err != nil {

@@ -70,6 +70,7 @@ func main() {
 	rp := proxy.New(client)
 
 	gw := gateway.New(cfg.Routes, limiter, ruleCache, rp)
+	gw.SetAPIKeys(cfg.Auth.APIKeys)
 	gw.SetRequestTimeout(cfg.UpstreamTimeout.Request)
 	gw.SetHealthCheckTimeout(cfg.HealthCheck.Timeout)
 	gw.StartHealthChecks(cfg.HealthCheck.Interval)

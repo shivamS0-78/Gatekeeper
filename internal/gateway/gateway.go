@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"io"
 	"log"
@@ -45,6 +46,8 @@ type Gateway struct {
 	nextUpstream   atomic.Uint64
 	healthClient   *http.Client
 	requestTimeout time.Duration
+	authMu         sync.RWMutex
+	apiKeys        map[string]string
 }
 
 func (u *Upstream) isHealthy() bool {
@@ -87,6 +90,57 @@ func (g *Gateway) SetRequestTimeout(timeout time.Duration) {
 	if timeout > 0 {
 		g.requestTimeout = timeout
 	}
+}
+
+func (g *Gateway) SetAPIKeys(keys map[string]string) {
+	copied := make(map[string]string, len(keys))
+	for k, v := range keys {
+		copied[k] = v
+	}
+	g.authMu.Lock()
+	g.apiKeys = copied
+	g.authMu.Unlock()
+}
+
+func extractAPIKey(r *http.Request) (key string, fromAuthHeader bool) {
+	if key = strings.TrimSpace(r.Header.Get("X-API-Key")); key != "" {
+		return key, false
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if token := strings.TrimSpace(auth[7:]); token != "" {
+			return token, true
+		}
+	}
+	return "", false
+}
+
+func (g *Gateway) authenticateRequest(r *http.Request) (string, bool) {
+	token, _ := extractAPIKey(r)
+	if token == "" {
+		return "", false
+	}
+
+	g.authMu.RLock()
+	defer g.authMu.RUnlock()
+
+	var matchedClient string
+	matched := false
+	tokenBytes := []byte(token)
+	for key, clientID := range g.apiKeys {
+		if subtle.ConstantTimeCompare(tokenBytes, []byte(key)) == 1 {
+			matchedClient = clientID
+			matched = true
+		}
+	}
+	return matchedClient, matched
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 }
 
 func (g *Gateway) StartHealthChecks(interval time.Duration) {
@@ -291,6 +345,7 @@ func (g *Gateway) proxyWithFailover(
 	w http.ResponseWriter,
 	r *http.Request,
 	route *config.Route,
+	trustedUserID string,
 ) {
 	retries := route.Retries
 	if retries < 0 {
@@ -333,6 +388,13 @@ func (g *Gateway) proxyWithFailover(
 			stripPrefix = route.Path
 		}
 		req := g.proxy.PrepareRequest(r, target, stripPrefix)
+		if trustedUserID != "" {
+			req.Header.Set("X-User-ID", trustedUserID)
+			req.Header.Del("X-API-Key")
+			if _, fromAuthHeader := extractAPIKey(r); fromAuthHeader {
+				req.Header.Del("Authorization")
+			}
+		}
 		if err := setAttemptBody(r, req); err != nil {
 			upstream.breaker.Abandon(permit)
 			http.Error(w, "Unable to replay request body", http.StatusBadRequest)
@@ -556,9 +618,24 @@ func copySSE(
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	userID := r.Header.Get("X-User-ID")
+	route, ok := g.MatchRoute(r.URL.Path)
+
+	var trustedUserID string
+	if ok && route.AuthRequired {
+		clientID, authed := g.authenticateRequest(r)
+		if !authed {
+			writeUnauthorized(w)
+			return
+		}
+		trustedUserID = clientID
+	}
+
+	userID := trustedUserID
 	if userID == "" {
-		userID = r.RemoteAddr
+		userID = r.Header.Get("X-User-ID")
+		if userID == "" {
+			userID = r.RemoteAddr
+		}
 	}
 
 	rule, err := g.ruleCache.GetRule(nil, userID)
@@ -586,11 +663,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	route, ok := g.MatchRoute(r.URL.Path)
 	if !ok {
 		apiHandler(w, r)
 		return
 	}
 
-	g.proxyWithFailover(w, r, route)
+	g.proxyWithFailover(w, r, route, trustedUserID)
 }
