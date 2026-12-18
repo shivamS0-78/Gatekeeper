@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -11,6 +12,7 @@ import (
 
 type RateLimiter struct {
 	rdb *redis.Client
+	seq atomic.Uint64
 }
 
 func NewRateLimiter(rdb *redis.Client) *RateLimiter {
@@ -21,14 +23,15 @@ func (rl *RateLimiter) AllowSlidingWindow(ctx context.Context, userId string, li
 	key := fmt.Sprintf("ratelimit:sliding:%s", userId)
 	now := time.Now()
 	clearBefore := now.Add(-window) //generating the timestamps of expired records
+	member := fmt.Sprintf("%d-%d", now.UnixNano(), rl.seq.Add(1))
 
 	pipe := rl.rdb.Pipeline() // creating pipeline to batch multiple commands
 
 	pipe.ZRemRangeByScore(ctx, key, "0", fmt.Sprintf("%d", clearBefore.UnixNano())) //removing expired timestamps
 	pipe.ZAdd(ctx, key, redis.Z{
 		Score:  float64(now.UnixNano()),
-		Member: now.UnixNano(),
-	}) // adding current timestamp
+		Member: member,
+	}) // adding current request with unique member
 
 	countReq := pipe.ZCard(ctx, key)
 	pipe.Expire(ctx, key, window)
@@ -38,13 +41,16 @@ func (rl *RateLimiter) AllowSlidingWindow(ctx context.Context, userId string, li
 		return false, 0, 0, fmt.Errorf("failed to execute pipeline : %w", err)
 	}
 
-	currentCOunt := countReq.Val()
-	remaining := int64(limit) - currentCOunt
+	currentCount := countReq.Val()
+	remaining := int64(limit) - currentCount
+	if remaining < 0 {
+		remaining = 0
+	}
 
 	resetTime := now.Add(window).Unix()
 
-	if currentCOunt >= int64(limit) {
-		return false, remaining, resetTime, nil
+	if currentCount > int64(limit) {
+		return false, 0, resetTime, nil
 	}
 
 	return true, remaining, resetTime, nil

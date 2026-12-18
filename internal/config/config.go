@@ -1,7 +1,11 @@
 package config
 
 import (
+	"errors"
+	"fmt"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -84,6 +88,56 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+func (c *Config) Validate() error {
+	if c.Server.Port < 0 || c.Server.Port > 65535 {
+		return fmt.Errorf("invalid server.port %d: must be between 1 and 65535", c.Server.Port)
+	}
+	if c.Server.ReadHeaderTimeout < 0 || c.Server.ShutdownTimeout < 0 {
+		return errors.New("server timeouts cannot be negative")
+	}
+	if c.HealthCheck.Interval < 0 || c.HealthCheck.Timeout < 0 {
+		return errors.New("health_check durations cannot be negative")
+	}
+	if c.UpstreamTimeout.Dial < 0 || c.UpstreamTimeout.TLSHandshake < 0 ||
+		c.UpstreamTimeout.ResponseHeader < 0 || c.UpstreamTimeout.Request < 0 {
+		return errors.New("upstream_timeout durations cannot be negative")
+	}
+
+	seenPaths := make(map[string]struct{}, len(c.Routes))
+	for i, r := range c.Routes {
+		if r.Path == "" || !strings.HasPrefix(r.Path, "/") {
+			return fmt.Errorf("route[%d]: path %q must start with '/'", i, r.Path)
+		}
+		if _, exists := seenPaths[r.Path]; exists {
+			return fmt.Errorf("route[%d]: duplicate path %q", i, r.Path)
+		}
+		seenPaths[r.Path] = struct{}{}
+
+		if len(r.Upstreams) == 0 {
+			return fmt.Errorf("route %q: at least one upstream is required", r.Path)
+		}
+		for _, rawURL := range r.Upstreams {
+			u, err := url.Parse(rawURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("route %q: invalid upstream URL %q", r.Path, rawURL)
+			}
+		}
+		if r.Retries < 0 {
+			return fmt.Errorf("route %q: retries cannot be negative", r.Path)
+		}
+		if r.RetryBackoff < 0 || r.MaxRetryBackoff < 0 || r.Timeout < 0 ||
+			r.Streaming.IdleTimeout < 0 || r.Streaming.MaxDuration < 0 {
+			return fmt.Errorf("route %q: durations cannot be negative", r.Path)
+		}
+		for _, status := range r.RetryableStatuses {
+			if status < 100 || status > 599 {
+				return fmt.Errorf("route %q: invalid HTTP status %d in retryable_statuses", r.Path, status)
+			}
+		}
+	}
+	return nil
+}
+
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 
@@ -94,6 +148,9 @@ func LoadConfig(path string) (*Config, error) {
 	var config Config
 
 	if err := yaml.Unmarshal(data, &config); err != nil {
+		return nil, err
+	}
+	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	config.applyDefaults()

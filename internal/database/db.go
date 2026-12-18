@@ -30,7 +30,7 @@ func InitDB() (*Clients, error) {
 		return nil, fmt.Errorf("postgres ping error : %w", err)
 	}
 
-	redisAddr := os.Getenv("REDDIS_ADDR")
+	redisAddr := os.Getenv("REDIS_ADDR")
 	if redisAddr == "" {
 		redisAddr = "localhost:6379"
 	}

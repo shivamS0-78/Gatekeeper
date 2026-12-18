@@ -104,27 +104,39 @@ func (g *Gateway) StartHealthChecks(interval time.Duration) {
 }
 
 // selectUpstream chooses an upstream that passes both the active health check
-// and its own circuit breaker. Acquiring a permit is what reserves the single
-// HALF-OPEN recovery probe, so callers must complete the permit with an outcome.
-func (g *Gateway) selectUpstream(route *config.Route) (*Upstream, *resilience.Permit) {
+// and its own circuit breaker, preferring upstreams not yet tried by this
+// request. Acquiring a permit reserves any HALF-OPEN recovery probe, so callers
+// must complete the permit with an outcome.
+func (g *Gateway) selectUpstream(route *config.Route, tried map[*Upstream]bool) (*Upstream, *resilience.Permit) {
 	upstreams := g.upstreams[route.Path]
 	if len(upstreams) == 0 {
 		return nil, nil
 	}
 
 	start := g.nextUpstream.Add(1) - 1
-	for i := uint64(0); i < uint64(len(upstreams)); i++ {
-		index := (start + i) % uint64(len(upstreams))
-		upstream := upstreams[index]
-		if !upstream.isHealthy() {
-			continue
+	for pass := 0; pass < 2; pass++ {
+		if pass == 1 && len(tried) == 0 {
+			break
 		}
+		for i := uint64(0); i < uint64(len(upstreams)); i++ {
+			index := (start + i) % uint64(len(upstreams))
+			upstream := upstreams[index]
+			if pass == 0 && tried[upstream] {
+				continue
+			}
+			if pass == 1 && !tried[upstream] {
+				continue
+			}
+			if !upstream.isHealthy() {
+				continue
+			}
 
-		permit, allowed := upstream.breaker.Acquire()
-		if !allowed {
-			continue
+			permit, allowed := upstream.breaker.Acquire()
+			if !allowed {
+				continue
+			}
+			return upstream, permit
 		}
-		return upstream, permit
 	}
 	return nil, nil
 }
@@ -286,7 +298,9 @@ func (g *Gateway) proxyWithFailover(
 	}
 	maxAttemptIndex := retries
 
+	var tried map[*Upstream]bool
 	if maxAttemptIndex > 0 {
+		tried = make(map[*Upstream]bool, maxAttemptIndex+1)
 		if err := ensureReplayableBody(r); err != nil {
 			http.Error(w, "Unable to read request body", http.StatusBadRequest)
 			return
@@ -298,10 +312,13 @@ func (g *Gateway) proxyWithFailover(
 			return
 		}
 
-		upstream, permit := g.selectUpstream(route)
+		upstream, permit := g.selectUpstream(route, tried)
 		if upstream == nil {
 			http.Error(w, "No eligible upstream available", http.StatusServiceUnavailable)
 			return
+		}
+		if tried != nil {
+			tried[upstream] = true
 		}
 
 		target, err := url.Parse(upstream.URL)
@@ -311,7 +328,11 @@ func (g *Gateway) proxyWithFailover(
 			return
 		}
 
-		req := g.proxy.PrepareRequest(r, target, route.Path)
+		stripPrefix := ""
+		if route.StripPrefix {
+			stripPrefix = route.Path
+		}
+		req := g.proxy.PrepareRequest(r, target, stripPrefix)
 		if err := setAttemptBody(r, req); err != nil {
 			upstream.breaker.Abandon(permit)
 			http.Error(w, "Unable to replay request body", http.StatusBadRequest)
